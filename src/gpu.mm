@@ -40,6 +40,8 @@ using namespace metal;
 struct Params {
   uint nr; uint n; uint br; uint p; uint row0; uint N; uint transform;
   float clampv; uint ld; uint B1; uint ldS; uint n1; uint n2; float tol;
+  uint q; float sx; float df;
+  uint dt; float lo; float sc;
 };
 
 inline float tf(float x, constant Params& P) {
@@ -48,15 +50,20 @@ inline float tf(float x, constant Params& P) {
   return x;
 }
 // chunk = consecutive file blocks, each column-major (nb x n)
-inline float ld_raw(device const float* raw, uint r, uint j, constant Params& P) {
+inline float ld_raw(device const uchar* raw, uint r, uint j, constant Params& P) {
   uint b = r / P.br; uint i = r - b * P.br; uint nb = min(P.br, P.nr - b * P.br);
-  return raw[(ulong)b * P.br * P.n + i + (ulong)j * nb];
+  ulong k = (ulong)b * P.br * P.n + i + (ulong)j * nb;
+  if (P.dt == 3) {                          // uint16 fixed point, 65535 = NA
+    ushort u = ((device const ushort*)raw)[k];
+    return u == 65535 ? NAN : P.lo + float(u) * P.sc;
+  }
+  return ((device const float*)raw)[k];
 }
 inline void kadd(thread float& s, thread float& c, float x) {
   float y = x - c; float t = s + y; c = (t - s) - y; s = t;
 }
 
-kernel void ols(device const float* raw [[buffer(0)]], constant Params& P [[buffer(1)]],
+kernel void ols(device const uchar* raw [[buffer(0)]], constant Params& P [[buffer(1)]],
                 device const float* Q [[buffer(2)]], device const float* H [[buffer(3)]],
                 device float* coef [[buffer(4)]], device float* sigma [[buffer(5)]],
                 device float* amean [[buffer(6)]], device uchar* flag [[buffer(7)]],
@@ -91,7 +98,7 @@ kernel void ols(device const float* raw [[buffer(0)]], constant Params& P [[buff
 }
 
 // Centred values (and squares) into an (n x ld) row-major buffer = column-major chunk.
-kernel void perm_prep(device const float* raw [[buffer(0)]], constant Params& P [[buffer(1)]],
+kernel void perm_prep(device const uchar* raw [[buffer(0)]], constant Params& P [[buffer(1)]],
                       device float* Mc [[buffer(2)]], device float* M2c [[buffer(3)]],
                       device float* tot2 [[buffer(4)]], device uchar* flag [[buffer(5)]],
                       uint r [[thread_position_in_grid]]) {
@@ -140,6 +147,33 @@ kernel void perm_count(device const float* S1 [[buffer(0)]], device const float*
   for (uint b = 1; b < P.B1; ++b) c += fabs(welch(S1[base + b], S2[base + b], T2, P)) >= thr ? 1u : 0u;
   tobs[g] = t0; cnt[g] = c;
 }
+
+// Freedman-Lane: G = centred rows x [R_Z P_b' xt | R_Z P_b' q_1..q | q_1..q], laid out
+// per permutation b as (q + 1) columns, then q columns for the observed covariate fit.
+inline float fl_t(device const float* G, ulong base, uint b, float T, constant Params& P) {
+  uint q1 = P.q + 1;
+  float a = G[base + (ulong)b * q1], c = 0;
+  for (uint k = 1; k < q1; ++k) { float v = G[base + (ulong)b * q1 + k]; c += v * v; }
+  float rss = max(T - c - a * a / P.sx, 1e-30f);
+  return (a / P.sx) / sqrt(rss / (P.df * P.sx));
+}
+kernel void fl_count(device const float* G [[buffer(0)]], device const float* tot2 [[buffer(1)]],
+                     constant Params& P [[buffer(2)]], device float* tobs [[buffer(3)]],
+                     device uint* cnt [[buffer(4)]], device const uchar* flag [[buffer(5)]],
+                     uint r [[thread_position_in_grid]]) {
+  if (r >= P.nr) return;
+  uint g = P.row0 + r;
+  if (flag[g]) { tobs[g] = NAN; cnt[g] = 0; return; }
+  ulong base = (ulong)r * P.ldS;
+  float T = tot2[r];
+  ulong toff = base + (ulong)P.B1 * (P.q + 1);
+  for (uint k = 0; k < P.q; ++k) { float v = G[toff + k]; T -= v * v; }
+  float t0 = fl_t(G, base, 0, T, P);
+  float thr = fabs(t0) * (1.0f - P.tol);
+  uint c = 0;
+  for (uint b = 1; b < P.B1; ++b) c += fabs(fl_t(G, base, b, T, P)) >= thr ? 1u : 0u;
+  tobs[g] = t0; cnt[g] = c;
+}
 )MSL";
 
 struct Params {
@@ -147,12 +181,16 @@ struct Params {
   float clampv;
   uint32_t ld, B1, ldS, n1, n2;
   float tol;
+  uint32_t q;
+  float sx, df;
+  uint32_t dt;
+  float lo, sc;
 };
 
 struct Ctx {
   id<MTLDevice> dev = nil;
   id<MTLCommandQueue> queue = nil;
-  id<MTLComputePipelineState> ols = nil, prep = nil, count = nil;
+  id<MTLComputePipelineState> ols = nil, prep = nil, count = nil, flc = nil;
   std::string err;
 };
 Ctx g;
@@ -177,14 +215,15 @@ bool ensure_ctx(std::string& err) {
       id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
       return f ? [g.dev newComputePipelineStateWithFunction:f error:&e2] : nil;
     };
-    g.ols = mk("ols"); g.prep = mk("perm_prep"); g.count = mk("perm_count");
-    if (!g.ols || !g.prep || !g.count) { err = "pipeline creation failed"; g.ols = nil; return false; }
+    g.ols = mk("ols"); g.prep = mk("perm_prep"); g.count = mk("perm_count"); g.flc = mk("fl_count");
+    if (!g.ols || !g.prep || !g.count || !g.flc) { err = "pipeline creation failed"; g.ols = nil; return false; }
   }
   return true;
 }
 
 // ----- file header (same format as prefetchr.cpp) -----
-struct Header { int64_t nrow = 0, ncol = 0, block_rows = 0; int32_t dtype = 0; int64_t data_offset = 4096; };
+struct Header { int64_t nrow = 0, ncol = 0, block_rows = 0; int32_t dtype = 0; int64_t data_offset = 4096; double lo = 0, scale = 1; };
+inline int64_t esz(const Header& h) { return h.dtype == 3 ? 2 : 4; }
 
 bool read_full(int fd, void* buf, size_t n, off_t off) {
   char* p = static_cast<char*>(buf);
@@ -199,10 +238,11 @@ bool read_full(int fd, void* buf, size_t n, off_t off) {
 }
 
 bool read_header(int fd, Header& h) {
-  char b[48];
+  char b[64];
   if (!read_full(fd, b, sizeof b, 0) || std::memcmp(b, "PFMAT01", 8) != 0) return false;
   std::memcpy(&h.nrow, b + 8, 8); std::memcpy(&h.ncol, b + 16, 8); std::memcpy(&h.block_rows, b + 24, 8);
   std::memcpy(&h.dtype, b + 32, 4); std::memcpy(&h.data_offset, b + 40, 8);
+  std::memcpy(&h.lo, b + 48, 8); std::memcpy(&h.scale, b + 56, 8);
   return true;
 }
 
@@ -234,9 +274,10 @@ struct Ring {
       }
       int64_t row0 = p * chunk_rows, nr = std::min(chunk_rows, h.nrow - row0);
       auto t0 = std::chrono::steady_clock::now();
-      bool ok = read_full(fd, [bufs[s] contents], (size_t)(nr * h.ncol * 4), (off_t)(h.data_offset + row0 * h.ncol * 4));
+      const int64_t es = esz(h);
+      bool ok = read_full(fd, [bufs[s] contents], (size_t)(nr * h.ncol * es), (off_t)(h.data_offset + row0 * h.ncol * es));
       io_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-      bytes += nr * h.ncol * 4;
+      bytes += nr * h.ncol * es;
       {
         std::lock_guard<std::mutex> lk(mu);
         if (!ok && error.empty()) error = std::string("read failed: ") + std::strerror(errno);
@@ -264,7 +305,7 @@ bool run_ring(const char* path, int64_t chunk_rows, int depth, bool nocache, Hea
   R.fd = open(path, O_RDONLY);
   if (R.fd < 0) { err = std::string("cannot open ") + path; return false; }
   if (!read_header(R.fd, R.h)) { err = "not a prefetchr file"; return false; }
-  if (R.h.dtype != 2) { err = "GPU backend needs a float32 file (pfm_write(..., dtype = \"float32\"))"; return false; }
+  if (R.h.dtype != 2 && R.h.dtype != 3) { err = "GPU backend needs a float32 or uint16 file (pfm_write(..., dtype = \"float32\"))"; return false; }
   if (nocache) fcntl(R.fd, F_NOCACHE, 1);
   hout = R.h;
   int64_t br = R.h.block_rows;
@@ -273,7 +314,7 @@ bool run_ring(const char* path, int64_t chunk_rows, int depth, bool nocache, Hea
   R.depth = std::max(2, depth);
   R.ready.assign(R.depth, -1);
   R.freed.assign(R.depth, -1);
-  size_t slot_bytes = (size_t)(std::min(R.chunk_rows, R.h.nrow) * R.h.ncol * 4);
+  size_t slot_bytes = (size_t)(std::min(R.chunk_rows, R.h.nrow) * R.h.ncol * esz(R.h));
   for (int i = 0; i < R.depth; ++i) {
     id<MTLBuffer> b = [g.dev newBufferWithLength:slot_bytes options:MTLResourceStorageModeShared];
     if (b == nil) { err = "cannot allocate GPU buffer"; return false; }
@@ -399,7 +440,7 @@ SEXP pf_gpu_ols(SEXP path, SEXP Q_, SEXP H_, SEXP chunk_rows_, SEXP depth_, SEXP
                      Rf_asLogical(nocache_) == TRUE, hh, st, err,
                      [&](id<MTLCommandBuffer> cb, id<MTLBuffer> raw, int64_t row0, int64_t nr, int64_t) {
     Params P{(uint32_t)nr, (uint32_t)n, (uint32_t)hh.block_rows, (uint32_t)p, (uint32_t)row0, (uint32_t)N,
-             (uint32_t)transform, clampv, 0, 0, 0, 0, 0, 0.f};
+             (uint32_t)transform, clampv, 0, 0, 0, 0, 0, 0.f, 0, 0.f, 0.f, (uint32_t)hh.dtype, (float)hh.lo, (float)hh.scale};
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setBuffer:raw offset:0 atIndex:0];
     [enc setBytes:&P length:sizeof P atIndex:1];
@@ -475,7 +516,7 @@ SEXP pf_gpu_perm(SEXP path, SEXP Pm_, SEXP chunk_rows_, SEXP depth_, SEXP nocach
   bool ok = run_ring(CHAR(STRING_ELT(path, 0)), cr, Rf_asInteger(depth_), Rf_asLogical(nocache_) == TRUE, hh, st, err,
                      [&](id<MTLCommandBuffer> cb, id<MTLBuffer> raw, int64_t row0, int64_t nr, int64_t chunk) {
     Params P{(uint32_t)nr, (uint32_t)n, (uint32_t)hh.block_rows, 0, (uint32_t)row0, (uint32_t)N,
-             (uint32_t)transform, clampv, ld, (uint32_t)B1, ldS, (uint32_t)(n - n2), (uint32_t)n2, tol};
+             (uint32_t)transform, clampv, ld, (uint32_t)B1, ldS, (uint32_t)(n - n2), (uint32_t)n2, tol, 0, 0.f, 0.f, (uint32_t)hh.dtype, (float)hh.lo, (float)hh.scale};
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setBuffer:raw offset:0 atIndex:0]; [enc setBytes:&P length:sizeof P atIndex:1];
     [enc setBuffer:Mc offset:0 atIndex:2]; [enc setBuffer:M2c offset:0 atIndex:3];
@@ -503,6 +544,94 @@ SEXP pf_gpu_perm(SEXP path, SEXP Pm_, SEXP chunk_rows_, SEXP depth_, SEXP nocach
     [e2 setBuffer:tobs offset:0 atIndex:4]; [e2 setBuffer:cnt offset:0 atIndex:5];
     [e2 setBuffer:fl offset:0 atIndex:6];
     dispatch(e2, g.count, nr);
+    [e2 endEncoding];
+  });
+  if (!ok) Rf_error("%s", err.c_str());
+  const char* nm[] = {"t", "count", "flag", "stats", ""};
+  SEXP out = PROTECT(Rf_mkNamed(VECSXP, nm));
+  SEXP T = PROTECT(Rf_allocVector(REALSXP, N)), Cn = PROTECT(Rf_allocVector(REALSXP, N)), F = PROTECT(Rf_allocVector(LGLSXP, N));
+  const float* tf = (const float*)[tobs contents]; const uint32_t* cf = (const uint32_t*)[cnt contents];
+  const uint8_t* ff = (const uint8_t*)[fl contents];
+  for (int64_t i = 0; i < N; ++i) { REAL(T)[i] = tf[i]; REAL(Cn)[i] = cf[i]; LOGICAL(F)[i] = ff[i] != 0; }
+  SET_VECTOR_ELT(out, 0, T); SET_VECTOR_ELT(out, 1, Cn); SET_VECTOR_ELT(out, 2, F);
+  SET_VECTOR_ELT(out, 3, stats_vec(st));
+  UNPROTECT(4);
+  return out;
+}
+
+// Freedman-Lane permutation test of one coefficient with covariates.
+// A: n x NC (column-major double), NC = B1 * (q + 1) + q. Returns list(t, count, flag, stats).
+SEXP pf_gpu_flperm(SEXP path, SEXP A_, SEXP B1_, SEXP q_, SEXP sx_, SEXP df_, SEXP chunk_rows_, SEXP depth_,
+                   SEXP nocache_, SEXP transform_, SEXP clamp_, SEXP tol_) {
+  std::string err;
+  if (!ensure_ctx(err)) Rf_error("%s", err.c_str());
+  const int n = Rf_nrows(A_), NC = Rf_ncols(A_), B1 = Rf_asInteger(B1_), q = Rf_asInteger(q_);
+  if (NC != B1 * (q + 1) + q) Rf_error("bad column count of the projection matrix");
+  int fd = open(CHAR(STRING_ELT(path, 0)), O_RDONLY);
+  Header h;
+  bool hok = fd >= 0 && read_header(fd, h);
+  if (fd >= 0) close(fd);
+  if (!hok) Rf_error("cannot read file header");
+  if (h.ncol != n) Rf_error("design has %d rows but the file has %lld columns", n, (long long)h.ncol);
+  const int64_t N = h.nrow;
+  const double* A = REAL(A_);
+  const uint32_t ldS = (uint32_t)((NC + 3) / 4 * 4);
+  id<MTLBuffer> Ab = [g.dev newBufferWithLength:(size_t)n * ldS * 4 options:MTLResourceStorageModeShared];
+  float* af = (float*)[Ab contents];
+  std::memset(af, 0, (size_t)n * ldS * 4);
+  for (int j = 0; j < NC; ++j) for (int i = 0; i < n; ++i) af[(size_t)i * ldS + j] = (float)A[i + (size_t)j * n];
+  int64_t br = h.block_rows;
+  int64_t cr = std::max<int64_t>(br, (int64_t)Rf_asReal(chunk_rows_) / br * br);
+  cr = std::min(cr, std::max<int64_t>(br, (N + br - 1) / br * br));
+  const uint32_t ld = (uint32_t)((cr + 15) / 16 * 16);
+  id<MTLBuffer> Mc = [g.dev newBufferWithLength:(size_t)n * ld * 4 options:MTLResourceStorageModePrivate];
+  id<MTLBuffer> M2c = [g.dev newBufferWithLength:(size_t)n * ld * 4 options:MTLResourceStorageModePrivate];
+  id<MTLBuffer> G = [g.dev newBufferWithLength:(size_t)ld * ldS * 4 options:MTLResourceStorageModePrivate];
+  id<MTLBuffer> tot2 = [g.dev newBufferWithLength:(size_t)ld * 4 options:MTLResourceStorageModePrivate];
+  id<MTLBuffer> tobs = [g.dev newBufferWithLength:(size_t)std::max<int64_t>(N, 1) * 4 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> cnt = [g.dev newBufferWithLength:(size_t)std::max<int64_t>(N, 1) * 4 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> fl = [g.dev newBufferWithLength:(size_t)std::max<int64_t>(N, 1) options:MTLResourceStorageModeShared];
+  if (!Mc || !M2c || !G) Rf_error("cannot allocate GPU scratch buffers; use a smaller chunk_mb");
+  MPSMatrixDescriptor* dA = [MPSMatrixDescriptor matrixDescriptorWithRows:n columns:ld rowBytes:ld * 4 dataType:MPSDataTypeFloat32];
+  MPSMatrixDescriptor* dB = [MPSMatrixDescriptor matrixDescriptorWithRows:n columns:NC rowBytes:ldS * 4 dataType:MPSDataTypeFloat32];
+  MPSMatrix* L = [[MPSMatrix alloc] initWithBuffer:Mc descriptor:dA];
+  MPSMatrix* Rm = [[MPSMatrix alloc] initWithBuffer:Ab descriptor:dB];
+  MPSMatrixMultiplication* mmFull = nil;
+  MPSMatrixMultiplication* mmLast = nil;
+  int64_t lastNr = -1;
+  const int transform = Rf_asInteger(transform_);
+  const float clampv = (float)Rf_asReal(clamp_), tol = (float)Rf_asReal(tol_);
+  const float sx = (float)Rf_asReal(sx_), dfv = (float)Rf_asReal(df_);
+  double st[4];
+  Header hh;
+  bool ok = run_ring(CHAR(STRING_ELT(path, 0)), cr, Rf_asInteger(depth_), Rf_asLogical(nocache_) == TRUE, hh, st, err,
+                     [&](id<MTLCommandBuffer> cb, id<MTLBuffer> raw, int64_t row0, int64_t nr, int64_t chunk) {
+    Params P{(uint32_t)nr, (uint32_t)n, (uint32_t)hh.block_rows, 0, (uint32_t)row0, (uint32_t)N,
+             (uint32_t)transform, clampv, ld, (uint32_t)B1, ldS, 0, 0, tol, (uint32_t)q, sx, dfv, (uint32_t)hh.dtype, (float)hh.lo, (float)hh.scale};
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setBuffer:raw offset:0 atIndex:0]; [enc setBytes:&P length:sizeof P atIndex:1];
+    [enc setBuffer:Mc offset:0 atIndex:2]; [enc setBuffer:M2c offset:0 atIndex:3];
+    [enc setBuffer:tot2 offset:0 atIndex:4]; [enc setBuffer:fl offset:0 atIndex:5];
+    dispatch(enc, g.prep, nr);
+    [enc endEncoding];
+    MPSMatrixMultiplication* mm;
+    if (nr == chunk) {
+      if (!mmFull) mmFull = [[MPSMatrixMultiplication alloc] initWithDevice:g.dev transposeLeft:YES transposeRight:NO
+                              resultRows:nr resultColumns:NC interiorColumns:n alpha:1.0 beta:0.0];
+      mm = mmFull;
+    } else {
+      if (!mmLast || lastNr != nr) { mmLast = [[MPSMatrixMultiplication alloc] initWithDevice:g.dev transposeLeft:YES transposeRight:NO
+                              resultRows:nr resultColumns:NC interiorColumns:n alpha:1.0 beta:0.0]; lastNr = nr; }
+      mm = mmLast;
+    }
+    MPSMatrixDescriptor* dC = [MPSMatrixDescriptor matrixDescriptorWithRows:nr columns:NC rowBytes:ldS * 4 dataType:MPSDataTypeFloat32];
+    MPSMatrix* C = [[MPSMatrix alloc] initWithBuffer:G descriptor:dC];
+    [mm encodeToCommandBuffer:cb leftMatrix:L rightMatrix:Rm resultMatrix:C];
+    id<MTLComputeCommandEncoder> e2 = [cb computeCommandEncoder];
+    [e2 setBuffer:G offset:0 atIndex:0]; [e2 setBuffer:tot2 offset:0 atIndex:1];
+    [e2 setBytes:&P length:sizeof P atIndex:2]; [e2 setBuffer:tobs offset:0 atIndex:3];
+    [e2 setBuffer:cnt offset:0 atIndex:4]; [e2 setBuffer:fl offset:0 atIndex:5];
+    dispatch(e2, g.flc, nr);
     [e2 endEncoding];
   });
   if (!ok) Rf_error("%s", err.c_str());

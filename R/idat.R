@@ -39,7 +39,7 @@
 #' Preprocess IDAT pairs into a .pfm file with memory-aware parallelism.
 pf_preprocess_idat <- function(prefixes, path, platform = c("EPIC", "HM450"), sample_names = NULL,
                                steps = "QCDPB", bmiq = TRUE, seed = 1L, workers = NULL, mem_fraction = 0.5,
-                               tmp = paste0(path, ".parts"), dtype = c("float32", "float64"),
+                               tmp = paste0(path, ".parts"), dtype = c("float32", "float64", "uint16"),
                                keep_parts = FALSE, verbose = TRUE) {
   for (p in c("sesame", if (bmiq) "wateRmelon"))
     if (!requireNamespace(p, quietly = TRUE)) stop("pf_preprocess_idat needs the ", p, " package")

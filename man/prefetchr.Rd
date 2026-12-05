@@ -22,6 +22,11 @@
 \alias{pf_permtest}
 \alias{pf_preprocess_idat}
 \alias{pf_nested_cv}
+\alias{pf_permtest_lm}
+\alias{pf_pca}
+\alias{pf_cor}
+\alias{pf_rowvars}
+\alias{print.pf_pca}
 \alias{dim.pfm}
 \alias{dimnames.pfm}
 \alias{print.pfm}
@@ -38,20 +43,20 @@ chooses chunk size, worker count, prefetch depth and page-cache policy.
 }
 \usage{
 pfm_open(path)
-pfm_write(x, path, block_rows = NULL, dtype = c("float32", "float64"))
-pfm_writer(path, ncol, block_rows = NULL, dtype = c("float32", "float64"),
-           colnames = NULL)
+pfm_write(x, path, block_rows = NULL, dtype = c("float32", "float64", "uint16"), range = c(0, 1))
+pfm_writer(path, ncol, block_rows = NULL, dtype = c("float32", "float64", "uint16"),
+           colnames = NULL, range = c(0, 1))
 pfm_read(x, rows = NULL)
 pfm_import_text(file, path, sep = ",", header = TRUE, chunk_lines = 50000L,
-                block_rows = NULL, dtype = c("float32", "float64"))
+                block_rows = NULL, dtype = c("float32", "float64", "uint16"), range = c(0, 1))
 pf_stream(x, chunk_rows = NULL, depth = 2L, io_threads = 1L, nocache = FALSE,
           chunks = NULL)
 pf_next(s, dimnames = TRUE)
 pf_close(s)
 pf_stream_stats(s)
 pf_apply(x, FUN, ..., plan = NULL, combine = NULL, chunks = NULL, verbose = FALSE)
-pf_map(x, FUN, path, ..., dtype = c("float32", "float64"), plan = NULL,
-       verbose = FALSE)
+pf_map(x, FUN, path, ..., dtype = c("float32", "float64", "uint16"), range = c(0, 1),
+       plan = NULL, verbose = FALSE)
 pf_plan(x, FUN = NULL, ..., mem_fraction = 0.5, max_workers = NULL,
         pilot_mb = 32, target_mb = 32, verbose = TRUE)
 pf_last_stats()
@@ -69,11 +74,19 @@ pf_permtest(x, group, B = 1000L, transform = c("M", "none"), clamp = 1e-3,
 pf_preprocess_idat(prefixes, path, platform = c("EPIC", "HM450"),
                    sample_names = NULL, steps = "QCDPB", bmiq = TRUE, seed = 1L,
                    workers = NULL, mem_fraction = 0.5, tmp = paste0(path, ".parts"),
-                   dtype = c("float32", "float64"), keep_parts = FALSE, verbose = TRUE)
+                   dtype = c("float32", "float64", "uint16"), keep_parts = FALSE, verbose = TRUE)
 pf_nested_cv(x, y, groups = NULL, covariates = NULL, K = c(20, 100, 500, 2000),
              C = c(0.05, 0.5), alpha = 0.5, mode = c("methyl", "resid", "methyl+cov"),
              outer = 5L, inner = 3L, repeats = 5L, seed = 42L, workers = NULL,
              mem_fraction = 0.5, final = TRUE, verbose = TRUE)
+pf_permtest_lm(x, design, coef = 2L, B = 1000L, transform = c("M", "none"),
+               clamp = 1e-4, seed = 1L, tol = 1e-5, gpu = NULL, chunk_mb = 128,
+               depth = 3L, nocache = NULL, plan = NULL, verbose = FALSE)
+pf_pca(x, k = 10L, top = NULL, rows = NULL, transform = NULL, clamp = 1e-4,
+       scale = FALSE, rotation = FALSE, plan = NULL, verbose = FALSE)
+pf_cor(x, transform = NULL, clamp = 1e-4, rows = NULL, cov = FALSE, plan = NULL)
+pf_rowvars(x, transform = NULL, clamp = 1e-4, plan = NULL)
+\method{print}{pf_pca}(x, ...)
 \method{dim}{pfm}(x)
 \method{dimnames}{pfm}(x)
 \method{print}{pfm}(x, ...)
@@ -86,7 +99,10 @@ pf_nested_cv(x, y, groups = NULL, covariates = NULL, K = c(20, 100, 500, 2000),
   \item{file}{delimited text file (may be \code{.gz}); first column = row names.}
   \item{block_rows}{rows per file block; default gives about 4 MB blocks.}
   \item{dtype}{storage type on disk: \code{"float32"} (half the size, about 7
-    significant digits) or \code{"float64"} (exact).}
+    significant digits), \code{"float64"} (exact) or \code{"uint16"} (a quarter of the
+    size: fixed point over \code{range}, 65,535 steps; for beta values in [0, 1] the
+    rounding error is at most 7.6e-6; values outside \code{range} are clipped with a warning).}
+  \item{range}{value range of \code{"uint16"} storage.}
   \item{ncol, colnames}{number and names of columns for \code{pfm_writer}.}
   \item{rows}{row indices to read; \code{NULL} reads all rows.}
   \item{sep, header, chunk_lines}{text parsing options for \code{pfm_import_text}.}
@@ -141,6 +157,14 @@ pf_nested_cv(x, y, groups = NULL, covariates = NULL, K = c(20, 100, 500, 2000),
   \item{mode}{features: sites only, sites after covariate residualisation, or sites plus covariates.}
   \item{outer, inner, repeats}{outer folds, inner folds for choosing K and C, and repeats of the outer split.}
   \item{final}{choose K and C on all samples and return the selected sites.}
+  \item{coef}{column (name or index) of \code{design} to test; the other columns are
+    covariates and must include an intercept.}
+  \item{gpu}{use the Metal GPU (default when the file is float32 or uint16 and a GPU exists).}
+  \item{k}{number of principal components returned.}
+  \item{top}{use only the \code{top} most variable rows (after \code{transform}).}
+  \item{scale}{scale every row to unit variance before the PCA.}
+  \item{rotation}{also return the row loadings (second pass over the file).}
+  \item{cov}{return the covariance instead of the correlation.}
 }
 \value{
 \code{pf_apply}: the combined results of \code{FUN} in row order.
@@ -150,9 +174,24 @@ a data frame with group sizes, means, variances, delta, Welch t, df and p.
 \code{pf_lmfit}, \code{pf_gpu_lmfit}: an \code{MArrayLM} object for
 \code{limma::eBayes}. \code{pf_preprocess_idat}: a \code{pfm} object with attribute \code{qc}.
 \code{pf_nested_cv}: a list (see Methylation helpers).
+\code{pf_permtest_lm}: a data frame with t, count and p (attribute \code{df}).
+\code{pf_pca}: a list with \code{sdev}, scores \code{x}, \code{var_explained},
+\code{n_rows} and optionally \code{rotation}. \code{pf_cor}: an n x n matrix.
 \code{pf_gpu_permtest}, \code{pf_permtest}: a data frame
 with the observed Welch t, the number of permutations at least as extreme, and
 the permutation p value (count + 1) / (B + 1).
+}
+\section{Whole-matrix and covariate-adjusted computations}{
+\code{pf_pca} accumulates the n x n Gram matrix of the row-centred data over row chunks
+(rows with missing values are skipped), so it equals \code{prcomp(t(X), center = TRUE)} on
+the same rows without holding X in memory. \code{top} adds a first pass that ranks rows by
+variance. \code{pf_cor} accumulates sample cross-products and sums in one pass.
+
+\code{pf_permtest_lm} is a Freedman-Lane permutation test: the residuals of the covariate-only
+model are permuted, added back to its fitted values, and the full model is refitted; the
+statistic is the ordinary least-squares t of \code{coef}. All permutations are computed
+with one matrix product per chunk (centred rows times a precomputed n x (B+1)(q+1)+q
+projection matrix), on the GPU or with BLAS.
 }
 \section{Methylation helpers}{
 \code{pf_preprocess_idat} runs the SeSAMe pipeline (\code{readIDATpair}, \code{pOOBAH} for

@@ -1,0 +1,27 @@
+# pf_pca / pf_cor / pf_rowvars against prcomp / cor / apply(var) on an in-memory copy
+library(prefetchr)
+set.seed(2)
+n <- 40; p <- 20000
+b <- matrix(rbeta(p * n, 2, 5), p, n, dimnames = list(paste0("cg", 1:p), paste0("s", 1:n)))
+b[1:500, 1:20] <- b[1:500, 1:20] + 0.2; b <- pmin(b, 0.99)
+b[7, 3] <- NA
+f <- pfm_write(b, tempfile(fileext = ".pfm"), dtype = "float64", block_rows = 512)
+M <- log2(pmax(b, 1e-4) / pmax(1 - b, 1e-4))
+pl <- list(chunk_rows = 2048, workers = 2L)
+v <- pf_rowvars(f, "M", plan = pl)
+stopifnot(isTRUE(all.equal(unname(v), unname(apply(M, 1, var, na.rm = TRUE)))))
+cc <- complete.cases(M)
+top <- order(ifelse(cc, apply(M, 1, var, na.rm = TRUE), NA), decreasing = TRUE, na.last = NA)[1:3000]
+ref <- prcomp(t(M[sort(top), ]), center = TRUE)
+pc <- pf_pca(f, k = 5, top = 3000, transform = "M", rotation = TRUE, plan = pl)
+stopifnot(isTRUE(all.equal(pc$sdev[1:39], ref$sdev[1:39])))
+for (j in 1:5) stopifnot(isTRUE(all.equal(abs(unname(pc$x[, j])), abs(unname(ref$x[, j])))))
+stopifnot(isTRUE(all.equal(abs(unname(pc$rotation[rownames(ref$rotation), 1])), abs(unname(ref$rotation[, 1])))))
+ps <- pf_pca(f, k = 3, transform = "M", scale = TRUE, plan = pl)
+rs <- prcomp(t(M[cc, ]), center = TRUE, scale. = TRUE)
+stopifnot(isTRUE(all.equal(ps$sdev[1:39], rs$sdev[1:39])))
+r <- pf_cor(f, plan = pl)
+stopifnot(isTRUE(all.equal(unname(r), unname(cor(b[cc, ])))))
+r2 <- pf_cor(f, transform = "M", cov = TRUE, plan = list(chunk_rows = 2048, workers = 1L))
+stopifnot(isTRUE(all.equal(unname(r2), unname(cov(M[cc, ])))))
+cat("PCA TESTS PASSED\n")

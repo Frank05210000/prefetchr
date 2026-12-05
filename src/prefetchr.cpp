@@ -2,8 +2,9 @@
 //
 // File layout (.pfm)
 //   bytes 0..4095   header: magic "PFMAT01\0", int64 nrow, int64 ncol,
-//                   int64 block_rows, int32 dtype (1 = float64, 2 = float32),
-//                   int32 reserved, int64 data_offset (= 4096)
+//                   int64 block_rows, int32 dtype (1 = float64, 2 = float32,
+//                   3 = uint16 fixed point), int32 reserved, int64 data_offset (= 4096),
+//                   double lo, double scale (uint16: value = lo + u * scale, u = 65535 is NA)
 //   then row blocks in order. Block b holds rows [b*block_rows, ...), stored
 //   column-major (nr x ncol). Because every block before b is full, the byte
 //   offset of any row r0 that starts a block is data_offset + r0*ncol*esize,
@@ -21,6 +22,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -50,9 +52,11 @@ struct Header {
   int64_t nrow = 0, ncol = 0, block_rows = 0;
   int32_t dtype = 2;
   int64_t data_offset = DATA_OFFSET;
+  double lo = 0, scale = 1;
 };
 
-inline int64_t esize(int32_t dt) { return dt == 2 ? 4 : 8; }
+inline int64_t esize(int32_t dt) { return dt == 3 ? 2 : dt == 2 ? 4 : 8; }
+const uint16_t U16_NA = 65535;
 
 using Clock = std::chrono::steady_clock;
 inline double secs(Clock::time_point a, Clock::time_point b) {
@@ -87,7 +91,7 @@ bool write_full(int fd, const void* buf, size_t n, off_t off) {
 }
 
 bool read_header(int fd, Header& h, std::string& err) {
-  char b[48];
+  char b[64];
   if (!read_full(fd, b, sizeof b, 0)) { err = "cannot read header"; return false; }
   if (std::memcmp(b, MAGIC, 8) != 0) { err = "not a prefetchr matrix file (bad magic)"; return false; }
   std::memcpy(&h.nrow, b + 8, 8);
@@ -95,7 +99,9 @@ bool read_header(int fd, Header& h, std::string& err) {
   std::memcpy(&h.block_rows, b + 24, 8);
   std::memcpy(&h.dtype, b + 32, 4);
   std::memcpy(&h.data_offset, b + 40, 8);
-  if (h.ncol <= 0 || h.block_rows <= 0 || (h.dtype != 1 && h.dtype != 2)) {
+  std::memcpy(&h.lo, b + 48, 8);
+  std::memcpy(&h.scale, b + 56, 8);
+  if (h.ncol <= 0 || h.block_rows <= 0 || h.dtype < 1 || h.dtype > 3) {
     err = "corrupt header"; return false;
   }
   return true;
@@ -109,6 +115,8 @@ bool write_header(int fd, const Header& h) {
   std::memcpy(b.data() + 24, &h.block_rows, 8);
   std::memcpy(b.data() + 32, &h.dtype, 4);
   std::memcpy(b.data() + 40, &h.data_offset, 8);
+  std::memcpy(b.data() + 48, &h.lo, 8);
+  std::memcpy(b.data() + 56, &h.scale, 8);
   return write_full(fd, b.data(), b.size(), 0);
 }
 
@@ -184,6 +192,14 @@ void fill_slot(Stream* s, Slot& sl, int64_t chunk) {
         const float* fi = f + j * nb;
         for (int64_t i = 0; i < nb; ++i) o[i] = (double)fi[i];
       }
+    } else if (h.dtype == 3) {
+      const uint16_t* u = reinterpret_cast<const uint16_t*>(src);
+      const double lo = h.lo, sc = h.scale;
+      for (int64_t j = 0; j < nc; ++j) {
+        double* o = out + r + j * nr;
+        const uint16_t* ui = u + j * nb;
+        for (int64_t i = 0; i < nb; ++i) o[i] = ui[i] == U16_NA ? NA_REAL : lo + ui[i] * sc;
+      }
     } else {
       const double* d = reinterpret_cast<const double*>(src);
       for (int64_t j = 0; j < nc; ++j)
@@ -245,24 +261,27 @@ SEXP pf_header(SEXP path) {
   bool ok = read_header(fd, h, err);
   close(fd);
   if (!ok) Rf_error("%s", err.c_str());
-  const char* nm[] = {"nrow", "ncol", "block_rows", "dtype", "data_offset", ""};
+  const char* nm[] = {"nrow", "ncol", "block_rows", "dtype", "data_offset", "lo", "scale", ""};
   SEXP out = PROTECT(Rf_mkNamed(VECSXP, nm));
   SET_VECTOR_ELT(out, 0, Rf_ScalarReal((double)h.nrow));
   SET_VECTOR_ELT(out, 1, Rf_ScalarReal((double)h.ncol));
   SET_VECTOR_ELT(out, 2, Rf_ScalarReal((double)h.block_rows));
   SET_VECTOR_ELT(out, 3, Rf_ScalarInteger(h.dtype));
   SET_VECTOR_ELT(out, 4, Rf_ScalarReal((double)h.data_offset));
+  SET_VECTOR_ELT(out, 5, Rf_ScalarReal(h.lo));
+  SET_VECTOR_ELT(out, 6, Rf_ScalarReal(h.scale));
   UNPROTECT(1);
   return out;
 }
 
-SEXP pf_create(SEXP path, SEXP ncol, SEXP block_rows, SEXP dtype) {
+SEXP pf_create(SEXP path, SEXP ncol, SEXP block_rows, SEXP dtype, SEXP lo, SEXP scale) {
   Header h;
   h.nrow = 0;
   h.ncol = (int64_t)Rf_asReal(ncol);
   h.block_rows = (int64_t)Rf_asReal(block_rows);
   h.dtype = Rf_asInteger(dtype);
-  if (h.ncol <= 0 || h.block_rows <= 0 || (h.dtype != 1 && h.dtype != 2))
+  h.lo = Rf_asReal(lo); h.scale = Rf_asReal(scale);
+  if (h.ncol <= 0 || h.block_rows <= 0 || h.dtype < 1 || h.dtype > 3 || !(h.scale > 0))
     Rf_error("invalid ncol, block_rows or dtype");
   int fd = open(path_arg(path), O_RDWR | O_CREAT | O_TRUNC, 0644);
   if (fd < 0) Rf_error("cannot create %s: %s", path_arg(path), std::strerror(errno));
@@ -289,12 +308,24 @@ SEXP pf_write_rows(SEXP path, SEXP row0_, SEXP x) {
   const double* X = REAL(x);
   std::vector<char> tmp((size_t)(std::min(br, nr) * nc * es));
   bool ok = true;
+  double clipped = 0;
   for (int64_t r = 0; r < nr && ok; r += br) {
     const int64_t nb = std::min(br, nr - r);
     if (h.dtype == 2) {
       float* f = reinterpret_cast<float*>(tmp.data());
       for (int64_t j = 0; j < nc; ++j)
         for (int64_t i = 0; i < nb; ++i) f[i + j * nb] = (float)X[r + i + j * nr];
+    } else if (h.dtype == 3) {
+      uint16_t* u = reinterpret_cast<uint16_t*>(tmp.data());
+      const double lo = h.lo, inv = 1.0 / h.scale;
+      for (int64_t j = 0; j < nc; ++j)
+        for (int64_t i = 0; i < nb; ++i) {
+          double v = X[r + i + j * nr];
+          if (std::isnan(v)) { u[i + j * nb] = U16_NA; continue; }
+          double q = std::nearbyint((v - lo) * inv);
+          if (q < 0) { q = 0; clipped++; } else if (q > 65534) { q = 65534; clipped++; }
+          u[i + j * nb] = (uint16_t)q;
+        }
     } else {
       double* d = reinterpret_cast<double*>(tmp.data());
       for (int64_t j = 0; j < nc; ++j) std::memcpy(d + j * nb, X + r + j * nr, (size_t)nb * 8);
@@ -303,7 +334,7 @@ SEXP pf_write_rows(SEXP path, SEXP row0_, SEXP x) {
   }
   close(fd);
   if (!ok) Rf_error("write failed: %s", std::strerror(errno));
-  return R_NilValue;
+  return Rf_ScalarReal(clipped);
 }
 
 SEXP pf_set_nrow(SEXP path, SEXP nrow_) {
@@ -498,6 +529,7 @@ SEXP pf_sysinfo_c() {
 SEXP pf_gpu_info();
 SEXP pf_gpu_ols(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
 SEXP pf_gpu_perm(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
+SEXP pf_gpu_flperm(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
 #endif
 
 static const R_CallMethodDef CallEntries[] = {
@@ -505,9 +537,10 @@ static const R_CallMethodDef CallEntries[] = {
     {"pf_gpu_info", (DL_FUNC)&pf_gpu_info, 0},
     {"pf_gpu_ols", (DL_FUNC)&pf_gpu_ols, 8},
     {"pf_gpu_perm", (DL_FUNC)&pf_gpu_perm, 8},
+    {"pf_gpu_flperm", (DL_FUNC)&pf_gpu_flperm, 12},
 #endif
     {"pf_header", (DL_FUNC)&pf_header, 1},
-    {"pf_create", (DL_FUNC)&pf_create, 4},
+    {"pf_create", (DL_FUNC)&pf_create, 6},
     {"pf_write_rows", (DL_FUNC)&pf_write_rows, 3},
     {"pf_set_nrow", (DL_FUNC)&pf_set_nrow, 2},
     {"pf_stream_open", (DL_FUNC)&pf_stream_open, 6},

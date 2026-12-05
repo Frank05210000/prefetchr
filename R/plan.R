@@ -14,7 +14,7 @@ pf_plan <- function(x, FUN = NULL, ..., mem_fraction = 0.5, max_workers = NULL,
   si <- pf_sysinfo()
   cores <- max_workers %||% si$logical_cores %||% parallel::detectCores()
   budget <- mem_fraction * si$available_ram
-  esz <- if (x$dtype == "float32") 4 else 8
+  esz <- .esize(x$dtype)
   row_disk <- x$ncol * esz
   row_mem <- x$ncol * 8
   file_bytes <- x$nrow * row_disk

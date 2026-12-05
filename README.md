@@ -21,10 +21,10 @@ CPU：多個 R worker 同時計算，動態排程（M4 的效能核心和節能�
 ## 安裝
 
 ```bash
-R CMD INSTALL /Users/frank_mini/Documents/ChatGPT/project/R-Stream/prefetchr_0.2.0.tar.gz
+R CMD INSTALL /Users/frank_mini/Documents/ChatGPT/project/R-Stream/prefetchr_0.3.0.tar.gz
 ```
 
-套件檔 `prefetchr_0.2.0.tar.gz` 可以複製到其他 Mac 上安裝（需要 Xcode Command Line Tools）。前處理要另外裝 sesame、wateRmelon，交叉驗證要裝 glmnet，limma 函式要裝 limma。
+套件檔 `prefetchr_0.3.0.tar.gz` 可以複製到其他 Mac 上安裝（需要 Xcode Command Line Tools）。前處理要另外裝 sesame、wateRmelon，交叉驗證要裝 glmnet，limma 函式要裝 limma。
 
 ## 用法
 
@@ -92,7 +92,7 @@ perm_cpu <- pf_permtest(f, group, B = 1000)      # 同樣的置換、同樣的�
 
 - **limma（OLS）：** 每個位點一個 GPU 執行緒，一次完成 beta → M、係數、殘差變異數。用 float32 加 Kahan 補償加法。有缺值的列會自動交回 CPU 用 limma 重算。
 - **置換檢定：** 先把每列置中，再用兩個大型矩陣乘法（MPS GEMM）一次算出所有置換的組內總和與平方和，最後在 GPU 上算 Welch t 並計數。
-- **限制：** 檔案必須是 float32；設計矩陣最多 16 個係數；置換檢定遇到含缺值的列會回傳 NA。
+- **限制：** 檔案必須是 float32 或 uint16；設計矩陣最多 16 個係數；置換檢定遇到含缺值的列會回傳 NA。
 
 ### GPU 實驗結果（10.4 GB，866,000 × 3,000，機器閒置時）
 
@@ -153,11 +153,51 @@ r$mean_auc; r$chosen; r$final$features
 
 資料放得進記憶體時，CPU 串流版不會比較快，但 GPU 版會。陰性對照腳本要跑 14 次 limma，每次都能省下約 10 秒。
 
+## 加共變數的置換檢定、16 位元儲存、分塊 PCA（0.3.0）
+
+### `pf_permtest_lm()`：校正年齡、白血球比例的置換檢定
+
+```r
+X <- model.matrix(~ group + age + sex + B + NK + CD4T + CD8T + Mono + Neutro + smoke_score, meta)
+r <- pf_permtest_lm(f, X, coef = "groupcase", B = 1000)   # t、count、p = (count + 1) / (B + 1)
+```
+
+- **方法（Freedman–Lane）：** 先用「只有共變數」的模型算殘差，打亂殘差後加回配適值，再用完整模型算組別的 t。對照是「共變數相同、只有組別無關」的情況，所以能校正年齡、白血球比例、抽菸這類干擾。
+- **算法：** 所有置換的統計量都可以寫成「置中後的資料 × 一個事先算好的矩陣」，所以每個區塊只要一次矩陣乘法（GPU 用 MPS GEMM，CPU 用 BLAS）。
+- **驗證：** t 值和 `lm()` 相同（差異 < 1e-8）。置換計數和逐一用 `lm` 跑的 Freedman–Lane 完全相同。GPU 和 CPU 的計數 99.99% 相同，其餘最多差 1。
+- **主線實測（326,122 位點 × 314 人，11 個係數，B = 1,000）：** GPU **1.2 秒**，CPU 115 秒，快了 96 倍。
+- **注意：** 主線有 129,085 個位點在 1,000 次置換中一次都沒被超過，p 值都卡在最小值 1/1001。位點這麼多時，要做多重檢定校正就需要更多次置換（例如 B = 10⁵），或改看 limma 的 p 值，置換檢定只拿來確認候選位點。
+
+### `dtype = "uint16"`：16 位元儲存，讀取量減半
+
+```r
+f16 <- pfm_write(beta, "beta16.pfm", dtype = "uint16")                 # beta 值，範圍預設 [0, 1]
+m16 <- pf_map(f, function(m) m, "beta16.pfm", dtype = "uint16")        # 現有的 .pfm 直接轉
+mv  <- pfm_write(M, "m16.pfm", dtype = "uint16", range = c(-10, 10))   # 其他範圍要自己指定
+```
+
+- **格式：** 定點數，值 = 下限 + u × 間距，u 介於 0～65,534；65,535 代表缺值。beta 值的間距是 1.5e-5，捨入誤差最多 7.6e-6，比晶片本身的量測誤差（約 0.01）小 1,000 倍以上。超出範圍的值會被截斷，並發出警告。
+- **用得到的地方：** `pf_apply` 等 CPU 函式，以及所有 GPU 函式（GPU 直接讀 16 位元，在 GPU 上解碼）。
+- **10.4 GB 資料實測（866,000 × 3,000）：** 檔案從 10.4 GB 變成 5.2 GB。GPU limma 從 4.8～5.8 秒降到 **1.9 秒**（冷讀）。加 1 個共變數的置換檢定 B = 1,000 是 4.3 秒。CPU 的 Welch t 沒有變快（5.3 秒 vs 5.7 秒），因為那個工作的瓶頸已經是 CPU，不是 SSD。
+- **精度（主線真實資料，GPU limma）：** logFC 最大差 5e-4。FDR < 0.05 的位點，float32 是 189,862 個，uint16 是 189,859 個；32.6 萬個位點裡有 15 個（0.005%）落在門檻邊緣而翻轉。需要逐位元一致時，請用 float32 或 float64。
+- **極端值的精度：** beta 很接近 0 或 1 時，轉成 M 值會放大捨入誤差。在 beta = 0.001 附近，M 值誤差約 0.01，這也是合成資料上係數差異達到 3e-3 的原因。
+
+### `pf_pca()`、`pf_cor()`、`pf_rowvars()`：需要看完整份資料的計算
+
+```r
+pc <- pf_pca(f, k = 5, top = 20000, transform = "M")   # 同 prcomp(t(M[最變異的 2 萬列, ]))
+cr <- pf_cor(f, transform = "M")                       # 樣本 × 樣本相關矩陣
+```
+
+- **做法：** PCA 只需要樣本 × 樣本的矩陣（n × n）。逐塊把每列置中後累加起來，再做特徵分解，所以記憶體只要 n × n，不管位點有多少。`top` 會先跑一遍，挑出最變異的列；`rotation = TRUE` 會再跑一遍，算出位點負荷。
+- **驗證：** 和 `prcomp`、`cor`、`cov` 結果相同（sdev 相對差 8e-16）。
+- **主線實測：** 記憶體內的 `prcomp` 5.3 秒，`pf_pca` 23.1 秒（要讀兩遍）。資料放得進記憶體時，原本的做法比較快；`pf_pca` 是給放不進記憶體的資料用的。樣本相關矩陣（314 × 314）12.8 秒。
+
 ## 什麼時候會變快、什麼時候不會
 
 - **會：** 資料大（幾 GB 以上）、計算是逐列獨立的（逐探針統計、limma、轉換）。
 - **不會：** 資料小（例如 27K 晶片）。測量和開 worker 的固定成本約 0.5 秒，GSE50409 反而從 0.22 秒變成 0.64 秒；這種情況 `pf_plan` 會自動改用單一 worker。
-- **需要改寫演算法：** 必須一次看到全部資料的計算（樣本間相關矩陣、PCA），目前還不支援分塊版本。
+- **需要整份資料的計算：** 樣本相關矩陣和 PCA 已經有分塊版（`pf_cor`、`pf_pca`）。其他需要一次看到全部資料的方法（例如分群），還要另外改寫。
 - **第一次轉檔：** `pfm_import_text` 比 data.table 的 `fread` 慢（GSE237100：12.5 秒 vs 3.6 秒），但只需要做一次，之後每次讀取只要 0.4 秒。
 
 ## 已知限制
@@ -174,8 +214,8 @@ r$mean_auc; r$chosen; r$final$features
 - `R/plan.R`：自動配置
 - `R/apply.R`：`pf_apply`、`pf_map`
 - `R/stats.R`：`pf_rowstats`、`pf_lmfit`
-- `R/idat.R`：`pf_preprocess_idat`；`R/cv.R`：`pf_nested_cv`
+- `R/idat.R`：`pf_preprocess_idat`；`R/cv.R`：`pf_nested_cv`；`R/pca.R`：`pf_pca`、`pf_cor`、`pf_rowvars`
 - `src/gpu.mm`、`R/gpu.R`：Metal GPU 後端（kernel 原始碼內嵌，執行時編譯，不需要 Xcode）
-- `tests/test-basic.R`：31 項測試；`tests/test-gpu.R`：6 項 GPU 對 CPU 的一致性測試
+- `tests/`：`test-basic.R`（31 項）、`test-gpu.R`（GPU 對 CPU）、`test-cv.R`、`test-pca.R`、`test-permlm.R`、`test-u16.R`
 - `inst/bench/`：實驗腳本（`make_data.R` 產生資料、`bench_one.R` 單次測試）
 - `inst/bench/run_bench.sh`、`memmon.py`：在專案的 R-Stream 資料夾執行，量時間、CPU、整個行程樹的峰值記憶體；`results_M4.csv` 是這次的原始數據；`run_gpu_bench.sh`、`bench_gpu.R`、`results_gpu_M4.csv` 是 GPU 實驗

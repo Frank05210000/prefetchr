@@ -7,13 +7,14 @@ pf_gpu_info <- function() {
 .gpu_check <- function(x) {
   if (is.character(x)) x <- pfm_open(x)
   if (!isTRUE(pf_gpu_info()$available)) stop("no Metal GPU available")
-  if (x$dtype != "float32") stop("the GPU backend reads float32 files; rewrite with pfm_write(..., dtype = \"float32\")")
+  if (!x$dtype %in% c("float32", "uint16")) stop("the GPU backend reads float32 or uint16 files; rewrite with pfm_write(..., dtype = \"float32\")")
   x
 }
 
 .transform_code <- function(transform) switch(match.arg(transform, c("M", "none")), M = 1L, none = 0L)
 
-.gpu_chunk <- function(x, mb) .round_chunk(x, mb * 2^20 / (4 * x$ncol))
+.gpu_chunk <- function(x, mb) .round_chunk(x, mb * 2^20 / (4 * x$ncol))   # mb of float32 work per chunk
+.disk_bytes <- function(x) x$nrow * x$ncol * .esize(x$dtype)
 
 #' GPU linear model for every row (same model as limma::lmFit with method "ls").
 #'
@@ -31,7 +32,7 @@ pf_gpu_lmfit <- function(x, design, transform = c("M", "none"), clamp = 1e-3,
   Q <- qr.Q(qrX)
   XtXinv <- chol2inv(qr.R(qrX))[order(qrX$pivot), order(qrX$pivot)]
   H <- design %*% XtXinv                         # coefficients = M %*% H
-  nocache <- nocache %||% (x$nrow * x$ncol * 4 > 0.5 * pf_sysinfo()$available_ram)
+  nocache <- nocache %||% (.disk_bytes(x) > 0.5 * pf_sysinfo()$available_ram)
   tc <- .transform_code(transform)
   r <- .Call(C_pf_gpu_ols, x$path, Q, H, .gpu_chunk(x, chunk_mb), as.integer(depth), isTRUE(nocache),
              tc, as.double(clamp))
@@ -62,7 +63,7 @@ pf_gpu_lmfit <- function(x, design, transform = c("M", "none"), clamp = 1e-3,
 
 .gpu_report <- function(st, x, nbad) {
   cat(sprintf("[prefetchr GPU] %.2f GB in %.2f s wall (%.2f GB/s) | SSD read %.2f s, GPU busy %.2f s, waited for SSD %.2f s | CPU refit rows %d\n",
-              x$nrow * x$ncol * 4 / 1e9, st[["wall_seconds"]], x$nrow * x$ncol * 4 / 1e9 / st[["wall_seconds"]],
+              .disk_bytes(x) / 1e9, st[["wall_seconds"]], .disk_bytes(x) / 1e9 / st[["wall_seconds"]],
               st[["io_seconds"]], st[["gpu_seconds"]], st[["wait_seconds"]], nbad))
 }
 
@@ -83,7 +84,7 @@ pf_gpu_permtest <- function(x, group, B = 1000L, transform = c("M", "none"), cla
   x <- .gpu_check(x)
   P <- .perm_matrix(group, B, seed)
   if (nrow(P) != x$ncol) stop("group must have length ncol(x)")
-  nocache <- nocache %||% (x$nrow * x$ncol * 4 > 0.5 * pf_sysinfo()$available_ram)
+  nocache <- nocache %||% (.disk_bytes(x) > 0.5 * pf_sysinfo()$available_ram)
   r <- .Call(C_pf_gpu_perm, x$path, P, .gpu_chunk(x, chunk_mb), as.integer(depth), isTRUE(nocache),
              .transform_code(transform), as.double(clamp), as.double(tol))
   out <- data.frame(t = r$t, count = r$count, p = (r$count + 1) / (B + 1), row.names = x$dimnames[[1]])
@@ -118,4 +119,72 @@ pf_permtest <- function(x, group, B = 1000L, transform = c("M", "none"), clamp =
   }
   s <- pf_apply(x, f, plan = plan, combine = rbind, verbose = verbose)
   data.frame(t = s[, "t"], count = s[, "count"], p = (s[, "count"] + 1) / (B + 1), row.names = x$dimnames[[1]])
+}
+
+# Projection matrix for the Freedman-Lane test (see pf_permtest_lm).
+.fl_setup <- function(design, coef, B, seed) {
+  design <- as.matrix(design); n <- nrow(design)
+  j <- if (is.character(coef)) match(coef, colnames(design)) else as.integer(coef)
+  if (length(j) != 1 || is.na(j)) stop("coef must name one column of design")
+  x <- design[, j]; Z <- design[, -j, drop = FALSE]
+  qz <- qr(Z)
+  if (max(abs(qr.resid(qz, rep(1, n)))) > 1e-8) stop("design must contain an intercept")
+  if (qr(design)$rank < ncol(design)) stop("design is not of full rank")
+  Qz <- qr.Q(qz)[, seq_len(qz$rank), drop = FALSE]
+  Rz <- function(v) v - Qz %*% crossprod(Qz, v)
+  xt <- as.vector(Rz(x)); sx <- sum(xt^2)
+  Zc <- scale(Z, center = TRUE, scale = FALSE)                 # covariates without the intercept direction
+  qc <- qr(Zc); q <- qc$rank
+  Qc <- if (q) qr.Q(qc)[, seq_len(q), drop = FALSE] else matrix(0, n, 0)
+  set.seed(seed)
+  perms <- c(list(seq_len(n)), replicate(B, sample.int(n), simplify = FALSE))
+  A <- do.call(cbind, lapply(perms, function(pm) { inv <- order(pm); Rz(cbind(xt[inv], Qc[inv, , drop = FALSE])) }))
+  A <- cbind(A, Qc)
+  list(A = A, B1 = B + 1L, q = q, sx = sx, df = n - qr(design)$rank)
+}
+
+#' Permutation test of one coefficient in a linear model with covariates
+#' (Freedman-Lane: residuals of the covariate-only model are permuted).
+#' Same t statistic as an ordinary least-squares fit of each row; p = (count + 1) / (B + 1).
+pf_permtest_lm <- function(x, design, coef = 2L, B = 1000L, transform = c("M", "none"), clamp = 1e-4,
+                           seed = 1L, tol = 1e-5, gpu = NULL, chunk_mb = 128, depth = 3L,
+                           nocache = NULL, plan = NULL, verbose = FALSE) {
+  if (is.character(x)) x <- pfm_open(x)
+  if (nrow(as.matrix(design)) != x$ncol) stop("design must have ncol(x) rows")
+  S <- .fl_setup(design, coef, B, seed)
+  tc <- .transform_code(transform)
+  gpu <- gpu %||% (x$dtype %in% c("float32", "uint16") && isTRUE(pf_gpu_info()$available))
+  if (gpu) {
+    x <- .gpu_check(x)
+    nocache <- nocache %||% (.disk_bytes(x) > 0.5 * pf_sysinfo()$available_ram)
+    NC <- ncol(S$A)
+    rows <- .round_chunk(x, chunk_mb * 2^20 / (4 * (NC + 2 * x$ncol)))   # GPU scratch ~ chunk_mb
+    r <- .Call(C_pf_gpu_flperm, x$path, S$A, S$B1, S$q, S$sx, as.double(S$df), rows, as.integer(depth),
+               isTRUE(nocache), tc, as.double(clamp), as.double(tol))
+    .pf_env$last_stats <- as.list(r$stats)
+    if (verbose) .gpu_report(r$stats, x, 0L)
+    tt <- r$t; cnt <- r$count; bad <- r$flag
+  } else {
+    A <- S$A; q1 <- S$q + 1L; B1 <- S$B1; toff <- B1 * q1
+    f <- function(m) {
+      if (tc == 1L) { m <- pmin(pmax(m, clamp), 1 - clamp); m <- log2(m / (1 - m)) }
+      bad <- !is.finite(rowSums(m)); m[bad, ] <- 0
+      m <- m - rowMeans(m)
+      G <- m %*% A
+      Tt <- rowSums(m * m) - if (S$q) rowSums(G[, toff + seq_len(S$q), drop = FALSE]^2) else 0
+      a <- G[, (seq_len(B1) - 1L) * q1 + 1L, drop = FALSE]
+      cc <- 0
+      for (k in seq_len(S$q)) cc <- cc + G[, (seq_len(B1) - 1L) * q1 + 1L + k, drop = FALSE]^2
+      t <- (a / S$sx) / sqrt(pmax(Tt - cc - a^2 / S$sx, 1e-300) / (S$df * S$sx))
+      cnt <- rowSums(abs(t[, -1, drop = FALSE]) >= abs(t[, 1]) * (1 - tol))
+      cbind(t = t[, 1], count = cnt, bad = bad)
+    }
+    plan <- plan %||% pf_plan(x, f, verbose = FALSE)
+    s <- pf_apply(x, f, plan = plan, combine = rbind, verbose = verbose)
+    tt <- s[, "t"]; cnt <- s[, "count"]; bad <- s[, "bad"] == 1
+  }
+  out <- data.frame(t = tt, count = cnt, p = (cnt + 1) / (B + 1), row.names = x$dimnames[[1]])
+  out[bad, ] <- NA
+  attr(out, "df") <- S$df
+  out
 }

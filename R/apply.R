@@ -81,14 +81,15 @@ pf_last_stats <- function() .pf_env$last_stats
 }
 
 #' Stream x through FUN and write the results (same rows, any columns) to a new .pfm.
-pf_map <- function(x, FUN, path, ..., dtype = c("float32", "float64"), plan = NULL, verbose = FALSE) {
+pf_map <- function(x, FUN, path, ..., dtype = c("float32", "float64", "uint16"), range = c(0, 1), plan = NULL, verbose = FALSE) {
   if (is.character(x)) x <- pfm_open(x)
   FUN <- match.fun(FUN)
   dtype <- match.arg(dtype)
   first <- FUN(pfm_read(x, seq_len(min(x$nrow, 2))), ...)
   if (!is.matrix(first) || nrow(first) != min(x$nrow, 2)) stop("FUN must return a matrix with the same rows as its input")
   path <- file.path(normalizePath(dirname(path), mustWork = TRUE), basename(path))
-  .Call(C_pf_create, path, as.double(ncol(first)), as.double(x$block_rows), .dtype_code(dtype))
+  u16 <- .u16_scale(range)
+  .Call(C_pf_create, path, as.double(ncol(first)), as.double(x$block_rows), .dtype_code(dtype), u16[["lo"]], u16[["scale"]])
   .Call(C_pf_set_nrow, path, x$nrow)
   writer <- function(m, ...) {
     r <- FUN(m, ...)
