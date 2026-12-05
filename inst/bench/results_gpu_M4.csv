@@ -1,0 +1,10 @@
+file,method,B,elapsed,checksum,blas,real,user,sys,peak_GB
+L_866k_x3000.pfm,gpu_ols,0,4.64,2.094481,blas_default,5.32,0.68,0.27,0.65
+L_866k_x3000.pfm,cpu_limma,0,15.47,2.094378,blas_default,15.79,116.44,9.68,6.85
+L_866k_x3000.pfm,cpu_ols,0,106.98,2.094378,OPENBLAS_NUM_THREADS=1,107.38,1002.07,5.84,5.22
+L_866k_x3000.pfm,gpu_ols,0,4.72,2.094481,blas_default,5.44,0.72,0.26,0.56
+S_866k_x400.pfm,gpu_perm,1000,1.39,432923098.000000,blas_default,1.75,0.36,0.40,0.31
+S_866k_x400.pfm,cpu_perm,1000,29.02,432923120.000000,OPENBLAS_NUM_THREADS=1,29.38,163.42,36.77,7.76
+S_866k_x400.pfm,cpu_perm_blas,1000,28.28,432923120.000000,blas_default,28.73,106.24,2.15,1.35
+L_866k_x3000.pfm,gpu_perm,1000,5.17,432984733.000000,blas_default,5.59,0.45,0.47,0.37
+L_866k_x3000.pfm,cpu_perm_blas,1000,133.66,432984737.000000,blas_default,134.12,529.23,40.58,3.28

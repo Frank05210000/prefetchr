@@ -1,0 +1,3 @@
+CXX_STD = CXX17
+PKG_OBJCXXFLAGS = -fobjc-arc
+PKG_LIBS = -lpthread -framework Metal -framework MetalPerformanceShaders -framework Foundation

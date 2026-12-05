@@ -1,0 +1,9 @@
+src/*.o
+src/*.so
+src/*.dll
+*.Rcheck/
+*.tar.gz
+.Rhistory
+.DS_Store
+*.pfm
+*.pfm.dimnames.rds
