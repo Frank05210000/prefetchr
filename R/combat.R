@@ -191,11 +191,11 @@ pf_combat <- function(x, batch, mod = NULL, path, par.prior = TRUE, mean.only = 
   sm <- function(M) { M <- M[valid, , drop = FALSE]; colnames(M) <- levels(batch)
     apply(M, 2, stats::quantile, probs = c(0, 0.25, 0.5, 0.75, 1), names = TRUE) }
   attr(res, "combat") <- list(
-    batches = levels(batch), n.batches = setNames(n.batches, levels(batch)),
+    batches = levels(batch), n.batches = stats::setNames(n.batches, levels(batch)),
     mean.only = mean.only, ref.batch = ref.batch, transform = transform,
-    gamma.bar = setNames(gamma.bar, levels(batch)), t2 = setNames(t2, levels(batch)),
-    a.prior = setNames(a.prior, levels(batch)), b.prior = setNames(b.prior, levels(batch)),
-    iterations = setNames(iters, levels(batch)),
+    gamma.bar = stats::setNames(gamma.bar, levels(batch)), t2 = stats::setNames(t2, levels(batch)),
+    a.prior = stats::setNames(a.prior, levels(batch)), b.prior = stats::setNames(b.prior, levels(batch)),
+    iterations = stats::setNames(iters, levels(batch)),
     gamma.star = sm(gs), delta.star = sm(dstar),
     n.adjusted = sum(valid), n.zero.var = sum(zero), n.skipped = sum(keep & !valid),
     missing.values = NAs)

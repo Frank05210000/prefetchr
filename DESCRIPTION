@@ -1,7 +1,7 @@
 Package: prefetchr
 Type: Package
 Title: Out-of-Core Block Streaming with Prefetch for Large Matrices
-Version: 0.3.0
+Version: 0.4.0
 Authors@R: person("prefetchr", "authors", role = c("aut", "cre"), email = "noreply@example.com")
 Description: Keeps large numeric matrices (for example DNA methylation beta
     values) on SSD in a row-block file format and streams them through R.
@@ -14,5 +14,5 @@ License: GPL-3
 Encoding: UTF-8
 SystemRequirements: C++17
 Imports: parallel, stats, utils, methods, matrixStats
-Suggests: limma, data.table, sesame, wateRmelon, glmnet
+Suggests: limma, data.table, sesame, wateRmelon, glmnet, sva, bumphunter, EpiDISH, MASS, quadprog, e1071, IlluminaHumanMethylation450kanno.ilmn12.hg19
 NeedsCompilation: yes

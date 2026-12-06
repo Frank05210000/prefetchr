@@ -1,6 +1,6 @@
 ---
 name: prefetchr
-description: Use the locally installed R package prefetchr whenever writing or running R code on large DNA methylation (or any large numeric) matrices — beta/M-value matrices from 450K/EPIC arrays, limma lmFit/eBayes on hundreds of thousands of CpGs, permutation tests (with or without covariates), IDAT preprocessing with sesame/BMIQ, PCA or sample correlation of the samples, nested cross-validation with glmnet, or any data too big for RAM (16 GB Mac). Triggers on limma, lmFit, prcomp on methylation, permutation test, sesame, readIDATpair, BMIQ, glmnet CV, fread of a multi-GB matrix, swap or out-of-memory problems.
+description: Use the locally installed R package prefetchr whenever writing or running R code on large DNA methylation (or any large numeric) matrices — beta/M-value matrices from 450K/EPIC arrays, limma lmFit/eBayes on hundreds of thousands of CpGs, permutation tests (with or without covariates), IDAT preprocessing with sesame/BMIQ, ComBat batch correction, bumphunter/DMR search, EpiDISH cell-type deconvolution, robust rlm EWAS, ComBat batch correction, bumphunter/DMR search, EpiDISH cell-type deconvolution, robust rlm EWAS, PCA or sample correlation of the samples, nested cross-validation with glmnet, or any data too big for RAM (16 GB Mac). Triggers on limma, lmFit, ComBat, sva, bumphunter, DMR, EpiDISH, rlm, ComBat, sva, bumphunter, DMR, EpiDISH, rlm, prcomp on methylation, permutation test, sesame, readIDATpair, BMIQ, glmnet CV, fread of a multi-GB matrix, swap or out-of-memory problems.
 ---
 
 # prefetchr: fast out-of-core methylation analysis (installed locally)
@@ -32,6 +32,10 @@ Check the installed version with `packageVersion("prefetchr")`; full reference:
 | `prcomp(t(M))`, `cor(M)`, `rowVars` | `pf_pca(x, k = 10, top = 20000, transform = "M")`, `pf_cor(x)`, `pf_rowvars(x)` | only for data that does not fit in RAM |
 | sesame `readIDATpair` / `prepSesame` / BMIQ loop | `pf_preprocess_idat(prefixes, "betas.pfm", platform = "EPIC")` | 88 samples: 5.4 min vs 39.2 min; picks worker count from measured memory |
 | sklearn/glmnet nested CV loop | `pf_nested_cv(M, y, groups, covariates, mode = "methyl")` | ~6x faster than the Python version |
+| `sva::ComBat(M, batch, mod)` | `pf_combat(x, batch, mod, path = "combat.pfm")` (parametric EB; writes a new .pfm) | 200K x 100: 5.6 s vs 30.1 s, 0.8 vs 2.8 GB |
+| `bumphunter::bumphunter` / minfi DMR search | `pf_dmr(x, design, coef, chr, pos, B = 100)` (same regions and p values) | 200K x 100, B=100: 8.3 s vs 65.1 s |
+| `EpiDISH::epidish` (blood cell fractions) | `pf_celltype(x, ref = "blood", method = "RPC")` | 450K x 200: same time, 175 MB vs 2.4 GB |
+| per-CpG `MASS::rlm` loop (robust EWAS) | `pf_rlm(x, design, coef = 2, psi = "huber")` | 300K x 300: 17 s vs ~446 s |
 
 ## Key details
 

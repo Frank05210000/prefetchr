@@ -21,10 +21,10 @@ CPU：多個 R worker 同時計算，動態排程（M4 的效能核心和節能�
 ## 安裝
 
 ```bash
-R CMD INSTALL /Users/frank_mini/Documents/ChatGPT/project/R-Stream/prefetchr_0.3.0.tar.gz
+R CMD INSTALL /Users/frank_mini/Documents/ChatGPT/project/R-Stream/prefetchr_0.4.0.tar.gz
 ```
 
-套件檔 `prefetchr_0.3.0.tar.gz` 可以複製到其他 Mac 上安裝（需要 Xcode Command Line Tools）。前處理要另外裝 sesame、wateRmelon，交叉驗證要裝 glmnet，limma 函式要裝 limma。
+套件檔 `prefetchr_0.4.0.tar.gz` 可以複製到其他 Mac 上安裝（需要 Xcode Command Line Tools）。前處理要另外裝 sesame、wateRmelon，交叉驗證要裝 glmnet，limma 函式要裝 limma。
 
 ## 用法
 
@@ -192,6 +192,19 @@ cr <- pf_cor(f, transform = "M")                       # 樣本 × 樣本相關�
 - **做法：** PCA 只需要樣本 × 樣本的矩陣（n × n）。逐塊把每列置中後累加起來，再做特徵分解，所以記憶體只要 n × n，不管位點有多少。`top` 會先跑一遍，挑出最變異的列；`rotation = TRUE` 會再跑一遍，算出位點負荷。
 - **驗證：** 和 `prcomp`、`cor`、`cov` 結果相同（sdev 相對差 8e-16）。
 - **主線實測：** 記憶體內的 `prcomp` 5.3 秒，`pf_pca` 23.1 秒（要讀兩遍）。資料放得進記憶體時，原本的做法比較快；`pf_pca` 是給放不進記憶體的資料用的。樣本相關矩陣（314 × 314）12.8 秒。
+
+## 移植常用甲基化套件、讓 AI 自動使用（0.4.0）
+
+| 原本的函式 | prefetchr | 和原本比對 | 實測（Apple M4） |
+|---|---|---|---|
+| `sva::ComBat` | `pf_combat(x, batch, mod, path)` | 差 1e-16（float64） | 20 萬 × 100：5.6 秒 vs 30.1 秒；記憶體 0.8 vs 2.8 GB |
+| `bumphunter::bumphunter`（DMR） | `pf_dmr(x, design, coef, chr, pos, B)` | 區域與 p 值相同 | 20 萬 × 100、B=100：8.3 秒 vs 65.1 秒 |
+| `EpiDISH::epidish`（細胞比例） | `pf_celltype(x, ref = "blood")` | 差 ≤ 1.7e-14 | 45 萬 × 200：時間相同；記憶體 175 MB vs 2.4 GB |
+| 逐位點 `MASS::rlm`（穩健迴歸） | `pf_rlm(x, design, coef)` | 差 ≤ 5e-14 | 30 萬 × 300：17 秒 vs 約 446 秒 |
+
+限制：`pf_combat` 只有參數法；`pf_dmr` 目前只用 CPU，置換次數 × 位點數的係數矩陣放在記憶體（45 萬 × B=1000 約 3.6 GB）；`pf_rlm` 只支援 method "M" 加 MAD 尺度。
+
+**讓 AI 寫程式時自動用這個套件：** 執行一次 `pf_ai_setup(project = "專案資料夾")`。它會安裝 Claude Code skill（`~/.claude/skills/prefetchr/`，任何專案中碰到大型甲基化矩陣都會自動載入），並在專案的 `CLAUDE.md`、`AGENTS.md`（Codex、Cursor、Gemini CLI 也會讀）加一段說明。重跑會就地更新，`remove = TRUE` 會移除。
 
 ## 什麼時候會變快、什麼時候不會
 

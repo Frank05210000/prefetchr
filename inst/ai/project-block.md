@@ -9,6 +9,7 @@ permutations and CV grids) prefer it over loading everything into memory:
 - IDAT + sesame + BMIQ -> `pf_preprocess_idat(prefixes, "betas.pfm")`
 - PCA / sample correlation of data larger than RAM -> `pf_pca()`, `pf_cor()`
 - nested CV with glmnet -> `pf_nested_cv()`
+- `sva::ComBat` -> `pf_combat()`; `bumphunter` DMRs -> `pf_dmr()`; `EpiDISH::epidish` -> `pf_celltype()`; per-CpG `MASS::rlm` -> `pf_rlm()`
 - any row-wise function -> `pf_apply(x, f)`; big text matrix -> `pfm_import_text()` once
 
 Not worth it for small data (27K arrays, a few thousand rows). Details: `?prefetchr`.
